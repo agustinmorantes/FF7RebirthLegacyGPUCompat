@@ -213,13 +213,13 @@ static std::unordered_map<std::string, std::vector<char>> g_replacements;
 
 static void LoadReplacementShaders() {
     wchar_t dir[MAX_PATH], path[MAX_PATH];
-    swprintf_s(dir, L"%slegacygpu_shaders\\", ProxyDir());
-    swprintf_s(path, L"%s*.cso", dir);
+    swprintf_s(dir, L"%lslegacygpu_shaders\\", ProxyDir());
+    swprintf_s(path, L"%ls*.cso", dir);
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileW(path, &fd);
     if (find == INVALID_HANDLE_VALUE) return;
     do {
-        swprintf_s(path, L"%s%s", dir, fd.cFileName);
+        swprintf_s(path, L"%ls%ls", dir, fd.cFileName);
         FILE* f = nullptr;
         if (_wfopen_s(&f, path, L"rb")) continue;
         std::vector<char> data(fd.nFileSizeLow);
@@ -254,7 +254,7 @@ static void WarnIfNoEmulationShaders() {
     Log("WARN: no converted mesh shaders in %lslegacygpu_shaders", ProxyDir());
     wchar_t text[MAX_PATH + 256];
     swprintf_s(text,
-               L"No converted shaders were found in:\n%slegacygpu_shaders\n\n"
+               L"No converted shaders were found in:\n%lslegacygpu_shaders\n\n"
                L"Without them most of the world is invisible. Reinstall the mod so that d3d12.dll and the "
                L"legacygpu_tools folder are in End\\Binaries\\Win64, then start the game again.",
                ProxyDir());
@@ -385,7 +385,7 @@ static PFN_CreatePipelineLibrary o_CreatePipelineLibrary;
 static HRESULT STDMETHODCALLTYPE H_CheckFeatureSupport(ID3D12Device* dev, D3D12_FEATURE f, void* data, UINT size) {
     HRESULT hr = o_CheckFeatureSupport(dev, f, data, size);
     static std::atomic<int> counts[128];
-    bool log = f < 128 && counts[f]++ < 3;
+    bool log = (UINT)f < 128 && counts[f]++ < 3;
 
     if (f == D3D12_FEATURE_FEATURE_LEVELS && size == sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) {
         auto* d = (D3D12_FEATURE_DATA_FEATURE_LEVELS*)data;
@@ -413,6 +413,14 @@ static HRESULT STDMETHODCALLTYPE H_CheckFeatureSupport(ID3D12Device* dev, D3D12_
         Log("CheckFeatureSupport feature=%d size=%u hr=0x%08lx", f, size, hr);
     }
     return hr;
+}
+
+// Capabilities as the driver reports them. The game creates several devices (one per adapter it
+// probes, then its own) and later ones share an already patched vtable, so asking through the
+// device would return the spoofed mesh tier.
+static HRESULT RealFeatureSupport(ID3D12Device* dev, D3D12_FEATURE f, void* data, UINT size) {
+    auto fn = (PFN_CheckFeatureSupport)(*(void***)dev)[vt_dev_CheckFeatureSupport];
+    return (fn == H_CheckFeatureSupport ? o_CheckFeatureSupport : fn)(dev, f, data, size);
 }
 
 static HRESULT ReturnPsoToken(ID3D12Device* dev, REFIID riid, void** out, const Hash* ms = nullptr) {
@@ -937,9 +945,9 @@ static HRESULT CreateEmuPso(ID3D12Device2* dev, std::vector<unsigned char> s, co
             val[15] ? ((const int*)(b + val[15]))[0] : -1, val[10] ? ((const int*)(b + val[10]))[1] : -1);
         if (sh[2].pShaderBytecode && FirstTime("PD", ps)) {
             wchar_t path[MAX_PATH];
-            swprintf_s(path, L"%slegacygpu_dump", ProxyDir());
+            swprintf_s(path, L"%lslegacygpu_dump", ProxyDir());
             CreateDirectoryW(path, nullptr);
-            swprintf_s(path, L"%slegacygpu_dump\\%S.ps.dxil", ProxyDir(), ps.s);
+            swprintf_s(path, L"%lslegacygpu_dump\\%hs.ps.dxil", ProxyDir(), ps.s);
             FILE* f = nullptr;
             if (!_wfopen_s(&f, path, L"wb")) {
                 fwrite(sh[2].pShaderBytecode, 1, sh[2].BytecodeLength, f);
@@ -1539,7 +1547,23 @@ static HRESULT(STDMETHODCALLTYPE* o_Close)(CL*);
 static void* g_programOrig[128];  // originals of the work-graph methods, by slot
 // Root-argument setters, [0] graphics and [1] compute.
 static void(STDMETHODCALLTYPE* o_SetRootSignature[2])(CL*, ID3D12RootSignature*);
-static void(STDMETHODCALLTYPE* o_SetRootDescriptorTable[2])(CL*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+using PFN_SetRootDescriptorTable = void(STDMETHODCALLTYPE*)(CL*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+// vkd3d-proton picks the implementation of these two per device, by the driver's descriptor
+// layout, so with two GPUs there are several list classes; each keeps its own originals.
+struct TableOrig {
+    std::atomic<void*> vtbl{nullptr};  // published after fn
+    PFN_SetRootDescriptorTable fn[2] = {};
+};
+static TableOrig g_tableOrigs[8];
+
+static void SetRootDescriptorTableOrig(int k, CL* cl, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) {
+    void* vtbl = *(void**)cl;
+    for (TableOrig& t : g_tableOrigs)
+        if (t.vtbl.load(std::memory_order_acquire) == vtbl) return t.fn[k](cl, i, h);
+    // A vtable we never patched but that carries our hook, e.g. another mod's copy: assume the
+    // first class rather than drop the call.
+    g_tableOrigs[0].fn[k](cl, i, h);
+}
 static void(STDMETHODCALLTYPE* o_SetRoot32BitConstant[2])(CL*, UINT, UINT, UINT);
 static void(STDMETHODCALLTYPE* o_SetRoot32BitConstants[2])(CL*, UINT, UINT, const void*, UINT);
 static void(STDMETHODCALLTYPE* o_SetRootView[2][3])(CL*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);  // CBV, SRV, UAV
@@ -1618,7 +1642,7 @@ static void ReplayRoots(CL* cl, int k, const RootArgs& a, UINT64 mask) {
         unsigned long i;
         _BitScanForward64(&i, m);
         switch (a.kind[i]) {
-            case kTable: o_SetRootDescriptorTable[k](cl, i, {a.value[i]}); break;
+            case kTable: SetRootDescriptorTableOrig(k, cl, i, {a.value[i]}); break;
             case kConstants:
                 for (UINT64 c = a.cset[i]; c;) {
                     unsigned long off;
@@ -1778,7 +1802,7 @@ static void STDMETHODCALLTYPE H_SetRootDescriptorTable(CL* cl, UINT i, D3D12_GPU
         a.kind[i] = kTable;
         a.value[i] = h.ptr;
     }
-    o_SetRootDescriptorTable[K](cl, i, h);
+    SetRootDescriptorTableOrig(K, cl, i, h);
 }
 
 static void TrackConstants(CL* cl, int k, UINT i, UINT off, UINT n, const void* data) {
@@ -2060,6 +2084,25 @@ static void STDMETHODCALLTYPE H_RSSetShadingRateImage(CL* cl, ID3D12Resource* im
     o_RSSetShadingRateImage(cl, img);
 }
 
+static void PatchRootDescriptorTables(CL* cl) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    void** vtbl = *(void***)cl;
+    for (TableOrig& t : g_tableOrigs) {
+        void* known = t.vtbl.load(std::memory_order_relaxed);
+        if (known == vtbl) return;
+        if (known) continue;
+        t.fn[0] = (PFN_SetRootDescriptorTable)vtbl[vt_cl_SetGraphicsRootDescriptorTable];
+        t.fn[1] = (PFN_SetRootDescriptorTable)vtbl[vt_cl_SetComputeRootDescriptorTable];
+        t.vtbl.store(vtbl, std::memory_order_release);  // before the hooks can run
+        void *graphics = nullptr, *compute = nullptr;
+        Patch(cl, vt_cl_SetGraphicsRootDescriptorTable, (void*)H_SetRootDescriptorTable<0>, &graphics);
+        Patch(cl, vt_cl_SetComputeRootDescriptorTable, (void*)H_SetRootDescriptorTable<1>, &compute);
+        return;
+    }
+    Log("WARN: command list vtable %p: too many descriptor-table variants, not patched", vtbl);
+}
+
 static void HookCommandList(ID3D12Device* dev, D3D12_COMMAND_LIST_TYPE type) {
     ID3D12CommandAllocator* alloc = nullptr;
     ID3D12GraphicsCommandList* gl = nullptr;
@@ -2092,10 +2135,12 @@ static void HookCommandList(ID3D12Device* dev, D3D12_COMMAND_LIST_TYPE type) {
             Patch(cl, vt_cl_ExecuteMetaCommand, (void*)H_ExecuteMetaCommand, (void**)&o_ExecuteMetaCommand);
             Patch(cl, vt_cl_SetGraphicsRootSignature, (void*)H_SetRootSignature<0>, (void**)&o_SetRootSignature[0]);
             Patch(cl, vt_cl_SetComputeRootSignature, (void*)H_SetRootSignature<1>, (void**)&o_SetRootSignature[1]);
-            Patch(cl, vt_cl_SetGraphicsRootDescriptorTable, (void*)H_SetRootDescriptorTable<0>,
-                  (void**)&o_SetRootDescriptorTable[0]);
-            Patch(cl, vt_cl_SetComputeRootDescriptorTable, (void*)H_SetRootDescriptorTable<1>,
-                  (void**)&o_SetRootDescriptorTable[1]);
+            // Bundles of a different class stay unhooked, like their other setters.
+            void** listVtbl = *(void***)cl;
+            if (type != D3D12_COMMAND_LIST_TYPE_BUNDLE ||
+                (listVtbl[vt_cl_SetGraphicsRootDescriptorTable] == (void*)g_tableOrigs[0].fn[0] &&
+                 listVtbl[vt_cl_SetComputeRootDescriptorTable] == (void*)g_tableOrigs[0].fn[1]))
+                PatchRootDescriptorTables(cl);
             Patch(cl, vt_cl_SetGraphicsRoot32BitConstant, (void*)H_SetRoot32BitConstant<0>,
                   (void**)&o_SetRoot32BitConstant[0]);
             Patch(cl, vt_cl_SetComputeRoot32BitConstant, (void*)H_SetRoot32BitConstant<1>,
@@ -2204,6 +2249,28 @@ void InstallDeviceHooks(IUnknown* unk) {
     }
     void* vtbl = *(void**)dev;
     RegisterMemoryAdapter(dev);
+    // Read for every device, not once per vtable: adapters with different capabilities can share
+    // one, and the game renders on the device it creates last.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6 = {};
+    RealFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof(o6));
+    g_vrsTier = o6.VariableShadingRateTier;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
+    RealFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7));
+    g_realMeshTier = o7.MeshShaderTier;
+    const LUID luid = dev->GetAdapterLuid();
+    Log("device %p adapter LUID %08lx:%08lx: VRS tier %d, mesh shader tier %d", dev, luid.HighPart, luid.LowPart,
+        g_vrsTier, g_realMeshTier);
+    // GPUs with mesh shaders run the game natively and need no converted shaders.
+    static std::mutex shadersMutex;
+    static bool refreshDone;
+    {
+        std::lock_guard<std::mutex> lock(shadersMutex);
+        const bool refresh = !g_realMeshTier && !refreshDone;
+        const bool refreshed = refresh && RefreshShaders();
+        refreshDone |= refresh;
+        if (g_replacements.empty()) LoadReplacementShaders();
+        if (g_cfg.emulateMesh && refreshed) WarnIfNoEmulationShaders();
+    }
     static std::atomic<void*> hookedVtbl{nullptr};
     if (hookedVtbl.exchange(vtbl) != vtbl) {
         Log("config: EmulateMeshShaders=%d MeshUsageDiagnostics=%d OptimizeMeshRootBindings=%d "
@@ -2213,16 +2280,6 @@ void InstallDeviceHooks(IUnknown* unk) {
             g_cfg.meshPerformanceDiagnostics, g_cfg.passPerformanceDiagnostics, g_cfg.passResourceDiagnostics,
             g_cfg.meshScratchMinMiB, g_cfg.meshScratchMaxMiB,
             g_cfg.meshScratchStepMiB, g_cfg.meshScratchShrinkSeconds);
-        D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6 = {};
-        dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof(o6));
-        g_vrsTier = o6.VariableShadingRateTier;
-        D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
-        dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7));
-        g_realMeshTier = o7.MeshShaderTier;
-        // GPUs with mesh shaders run the game natively and need no converted shaders.
-        bool refreshed = g_realMeshTier || RefreshShaders();
-        if (g_replacements.empty()) LoadReplacementShaders();
-        if (g_cfg.emulateMesh && !g_realMeshTier && refreshed) WarnIfNoEmulationShaders();
         Patch(dev, vt_dev_CheckFeatureSupport, (void*)H_CheckFeatureSupport, (void**)&o_CheckFeatureSupport);
         Patch(dev, vt_dev_CreateGraphicsPipelineState, (void*)H_CreateGraphicsPipelineState,
               (void**)&o_CreateGraphicsPipelineState);
@@ -2238,7 +2295,7 @@ void InstallDeviceHooks(IUnknown* unk) {
         HookCommandList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
         HookCommandList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
         HookCommandList(dev, D3D12_COMMAND_LIST_TYPE_BUNDLE);
-        Log("device hooks installed on vtable %p (VRS tier %d, mesh shader tier %d)", vtbl, g_vrsTier, g_realMeshTier);
+        Log("device hooks installed on vtable %p", vtbl);
     }
     dev->Release();
 }

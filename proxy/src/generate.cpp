@@ -233,7 +233,7 @@ bool RefreshShaders() {
     wchar_t text[MAX_PATH + 256];
     swprintf_s(text,
                L"Converting the game's shaders failed (code %lu). The game will start, but parts of the world may "
-               L"be invisible. It tries again on the next start.\n\nDetails are in %slegacygpu.log.",
+               L"be invisible. It tries again on the next start.\n\nDetails are in %lslegacygpu.log.",
                code, dir.c_str());
     MessageBoxW(nullptr, text, kTitle, MB_OK | MB_ICONWARNING | MB_TOPMOST);
     return false;

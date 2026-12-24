@@ -2,6 +2,8 @@
 /work/
 # Build output and downloaded or generated tools
 /proxy/build/
+/proxy/build-linux/
+/.venv/
 /tools/dxc-*/
 /tools/.venv/
 /tools/downloads/

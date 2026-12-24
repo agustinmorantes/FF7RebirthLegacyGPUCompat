@@ -363,11 +363,11 @@ static void LogBarriers(const Batch& b, size_t span) {
 // Raw rows, tightly packed; the name carries id, resource, width, height, rows, DXGI format and row bytes.
 static void WriteDumps(const Batch& b) {
     wchar_t dir[MAX_PATH];
-    swprintf_s(dir, L"%slegacygpu_dump", ProxyDir());
+    swprintf_s(dir, L"%lslegacygpu_dump", ProxyDir());
     CreateDirectoryW(dir, nullptr);
     for (const PassDump& d : b.dumps) {
         wchar_t path[MAX_PATH];
-        swprintf_s(path, L"%s\\%03u_%p_%ux%u_r%u_f%u_b%llu.raw", dir, d.id, d.src, d.fp.Footprint.Width,
+        swprintf_s(path, L"%ls\\%03u_%p_%ux%u_r%u_f%u_b%llu.raw", dir, d.id, d.src, d.fp.Footprint.Width,
                    d.fp.Footprint.Height, d.rows, d.fp.Footprint.Format, d.rowBytes);
         const unsigned char* p = nullptr;
         D3D12_RANGE r = {0, (SIZE_T)d.fp.Footprint.RowPitch * (d.rows - 1) + (SIZE_T)d.rowBytes};  // last row unpadded

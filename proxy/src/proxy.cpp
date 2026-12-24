@@ -1,6 +1,7 @@
 // d3d12.dll proxy: forwards everything to System32\d3d12.dll (which still honours the exe's
 // Agility SDK exports), spoofs the 12_2 device request and installs the logging hooks.
 #include <d3d12.h>
+#include <share.h>
 #include <cstdio>
 #include <cstdarg>
 #include <mutex>
@@ -13,13 +14,13 @@ static FILE* g_log;
 static std::mutex g_logMutex;
 
 // Placeholder for the real module's exported DRED data block (a data export can't be stubbed).
-extern "C" __declspec(align(16)) unsigned char g_dredData[64] = {};
+extern "C" alignas(16) unsigned char g_dredData[64] = {};
 
 void Log(const char* fmt, ...) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     if (!g_log) {
         wchar_t path[MAX_PATH];
-        swprintf_s(path, L"%slegacygpu.log", g_dir);
+        swprintf_s(path, L"%lslegacygpu.log", g_dir);
         g_log = _wfsopen(path, L"w", _SH_DENYWR);
         if (!g_log) return;
     }
@@ -105,7 +106,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         while (n && g_dir[n - 1] != L'\\') --n;
         g_dir[n] = 0;
         wchar_t ini[MAX_PATH];
-        swprintf_s(ini, L"%slegacygpu.ini", g_dir);
+        swprintf_s(ini, L"%lslegacygpu.ini", g_dir);
         g_cfg.emulateMesh = GetPrivateProfileIntW(L"legacygpu", L"EmulateMeshShaders", 1, ini);
         g_cfg.meshUsageDiagnostics = GetPrivateProfileIntW(L"legacygpu", L"MeshUsageDiagnostics", 0, ini);
         g_cfg.optimizeMeshRootBindings = GetPrivateProfileIntW(L"legacygpu", L"OptimizeMeshRootBindings", 1, ini);
